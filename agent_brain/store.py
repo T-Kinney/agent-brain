@@ -40,15 +40,24 @@ def locked_append(path, obj, durable=True):
 
 
 def read_rows(path):
-    """Return (rows, bad_line_count). Unparseable lines are skipped, never fatal."""
+    """Return (rows, bad_line_count).
+
+    Unparseable, truncated and undecodable lines are skipped one at a time.
+    A single bad line (for example a JSONL row cut short when the disk filled)
+    never raises and never hides the rest of the file.
+    """
     rows, bad = [], 0
     try:
-        fh = open(str(path), encoding="utf-8")
+        raw = open(str(path), "rb")
     except FileNotFoundError:
         return rows, 0
-    with fh:
-        for line in fh:
-            line = line.strip()
+    with raw:
+        for bline in raw:
+            try:
+                line = bline.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                bad += 1
+                continue
             if not line:
                 continue
             try:
