@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-brain"
+version = "1.0.0"
+description = "Zero-dependency local memory and self-training trigger recall for AI assistants."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Ryker Phoenix LLC" }]
+dependencies = []
+keywords = ["ai-assistant", "memory", "sqlite", "fts5", "recall", "agents"]
+
+[project.scripts]
+brain = "agent_brain.cli:main"
+
+[tool.setuptools]
+packages = ["agent_brain"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider"
