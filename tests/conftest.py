@@ -117,8 +117,8 @@ def _hermetic(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_LIVE_DIR", str(tmp_path / "live-brain-never-written"))
     monkeypatch.setenv("BRAIN_DIR", str(tmp_path / "brain"))
     for k in list(os.environ):
-        if k.startswith(("BRAIN_FAKE_", "BRAIN_AGENT")):
-            monkeypatch.delenv(k)
+        if k.startswith(("BRAIN_FAKE_", "BRAIN_AGENT", "BRAIN_NO_", "BRAIN_DELTA_", "BRAIN_FLEET_")):
+            monkeypatch.delenv(k, raising=False)
     yield
 
 

@@ -10,11 +10,13 @@ USAGE = """usage: brain <command> [options]
   start of turn:  brain turn "<owner message>" --tid <turn id>
   save:           brain remember "<key info first>" --type preference --tags coffee --entities person:sam
   find:           brain q "<words>"  |  brain expand <id>  |  brain due
+  fleet rules:    brain standing-check | brain preflight --action <action> | brain fleet-check
   health:         brain test-recall  |  brain doctor  |  brain backup
   every command:  brain help"""
 
 COMMANDS = ("init turn recall remember q expand supersede forget done redate due guard reject draft asks deliver "
-            "cite harvest train-triggers test-recall miss compact molt doctor backup restore reindex stats").split()
+            "cite harvest train-triggers test-recall miss compact molt doctor backup restore reindex stats "
+            "standing standing-check hard preflight fleet-check").split()
 
 
 class _Parser(argparse.ArgumentParser):
@@ -85,12 +87,32 @@ def c_recall(b, ns):
           "\n".join(l for _, l in lines) or "RECALL: no matching facts")
 
 
+def _standing_text(hits):
+    from .standing import render_block
+    return render_block(hits)
+
+
 def c_remember(b, ns):
-    row = b.remember(" ".join(ns.summary), type=ns.type, tags=_csv(ns.tags), entities=_csv(ns.entities),
-                     priority=ns.priority, due=ns.due, expires=ns.expires, pin=ns.pin, force=ns.force,
-                     source=ns.source, body=ns.body)
+    try:
+        row = b.remember(" ".join(ns.summary), type=ns.type, tags=_csv(ns.tags), entities=_csv(ns.entities),
+                         priority=ns.priority, due=ns.due, expires=ns.expires, pin=ns.pin, force=ns.force,
+                         source=ns.source, body=ns.body)
+    except BrainError:
+        # The preview ran before the write. Surface it even when the save is refused,
+        # so a duplicate note cannot hide a standing rule.
+        block = _standing_text(getattr(b, "last_standing", []))
+        if block and not getattr(ns, "json", False):
+            print(block)
+        raise
     ent = (row["entities"] or [None])[0]
-    _emit(ns, row, "REMEMBERED %s -> %s%s" % (row["id"], b.facts_path, " (entity %s)" % ent if ent else ""))
+    hits = getattr(b, "last_standing", [])
+    block = _standing_text(hits)
+    payload = dict(row)
+    payload["standing"] = hits
+    text = "REMEMBERED %s -> %s%s" % (row["id"], b.facts_path, " (entity %s)" % ent if ent else "")
+    if block:
+        text = block + "\n" + text
+    _emit(ns, payload, text)
 
 
 def c_q(b, ns):
@@ -282,6 +304,120 @@ def c_stats(b, ns):
     _emit(ns, st, "  ".join("%s=%s" % kv for kv in st.items()))
 
 
+def c_standing(b, ns):
+    from . import standing
+    b.require()
+    if ns.action == "add":
+        rule = standing.add_rule(b.standing_path, " ".join(ns.text), rule_id=ns.id, handles=_csv(ns.handles),
+                                 aliases=_csv(ns.aliases), keywords=_csv(ns.keywords), agents=_csv(ns.agents),
+                                 pinned=ns.pin)
+        _emit(ns, rule, "STANDING %s" % rule["id"])
+        return 0
+    if ns.action == "rm":
+        if not ns.text:
+            raise BrainError("brain standing rm <id>")
+        standing.remove_rule(b.standing_path, ns.text[0])
+        print("REMOVED %s" % ns.text[0])
+        return 0
+    doc = standing.load(b.standing_path)
+    if doc.get("_error"):
+        raise BrainError("standing_rules.json: %s" % doc["_error"])
+    rules = doc.get("rules") or []
+    lines = ["%s %s" % (r.get("id"), " ".join(str(r.get("text") or "").split())[:120]) for r in rules]
+    _emit(ns, rules, "\n".join(lines) or "no standing rules")
+
+
+def c_standing_check(b, ns):
+    from . import standing
+    from .flags import off
+    b.require()
+    doc = standing.load(b.standing_path)
+    if ns.query or ns.handle or ns.expect:
+        probes = [{"id": "cli", "query": ns.query or "", "handle": ns.handle,
+                   "expect": _csv(ns.expect), "agent": b.agent}]
+        if not probes[0]["expect"]:
+            hits = standing.match_text(b.standing_path, ns.query or "", agent=b.agent, handle=ns.handle,
+                                       honor_flag=False)
+            note = " (injection off: BRAIN_NO_STANDING=1)" if off("STANDING") else ""
+            text = standing.render_block(hits) or "STANDING: no matching rules"
+            _emit(ns, {"hits": hits, "injection_off": off("STANDING")}, text + note)
+            return 0 if hits else 3
+    elif ns.probe:
+        probes = [p for p in doc.get("probes") or [] if p.get("id") == ns.probe]
+        if not probes:
+            raise BrainError("no standing probe %s" % ns.probe)
+    else:
+        probes = list(doc.get("probes") or [])
+        if not probes:
+            raise BrainError("no sample query and no probes in standing_rules.json")
+    results = standing.run_probes(b.standing_path, probes, agent=b.agent)
+    bad = [r for r in results if not r.get("ok")]
+    lines = []
+    for r in results:
+        if r.get("ok"):
+            lines.append("PASS probe %s -> %s" % (r["id"], ", ".join(r.get("got") or [])))
+        else:
+            lines.append("FAIL probe %s: %s" % (r["id"], r.get("detail") or "did not fire"))
+    if off("STANDING"):
+        lines.append("NOTE injection off (BRAIN_NO_STANDING=1); probes still evaluate the registry")
+    lines.append("STANDING-CHECK %s" % ("PASS" if not bad else "FAIL"))
+    _emit(ns, results, "\n".join(lines))
+    return 0 if not bad else 3
+
+
+def c_hard(b, ns):
+    from . import hardrules
+    b.require()
+    if ns.action == "add":
+        rule = hardrules.add_rule(b.hard_rules_path, " ".join(ns.text), ns.id, actions=_csv(ns.actions),
+                                  allow_transport=_csv(ns.allow_transport), deny_transport=_csv(ns.deny_transport),
+                                  require_attachment=ns.require_attachment, allow_agents=_csv(ns.agents))
+        _emit(ns, rule, "HARD %s" % rule["id"])
+        return 0
+    if ns.action == "rm":
+        if not ns.text:
+            raise BrainError("brain hard rm <id>")
+        hardrules.remove_rule(b.hard_rules_path, ns.text[0])
+        print("REMOVED %s" % ns.text[0])
+        return 0
+    doc = hardrules.load(b.hard_rules_path)
+    if doc.get("_error"):
+        raise BrainError("hard_rules.json: %s" % doc["_error"])
+    rules = doc.get("rules") or []
+    lines = ["%s %s" % (r.get("id"), r.get("summary") or "") for r in rules]
+    _emit(ns, rules, "\n".join(lines) or "no hard rules")
+
+
+def c_preflight(b, ns):
+    from . import hardrules
+    b.require()
+    ctx = {"action": ns.action, "transport": ns.transport or "", "channel": ns.channel or "",
+           "attachment": ns.attachment or ns.file or "", "message": ns.message or ""}
+    for item in ns.set or []:
+        if "=" not in item:
+            raise BrainError("--set expects key=value, got '%s'" % item)
+        key, value = item.split("=", 1)
+        ctx[key.strip()] = value
+    result = hardrules.evaluate(b.hard_rules_path, ns.action, ctx, agent=b.agent)
+    if result.get("skipped"):
+        print("PREFLIGHT skipped (BRAIN_NO_PREFLIGHT=1)")
+        return 0
+    if result["ok"]:
+        _emit(ns, result, "PREFLIGHT OK action=%s checked=%d" % (ns.action, result["checked"]))
+        return 0
+    for violation in result["violations"]:
+        print("FAILED: %s: %s" % (violation["id"], violation["reason"]), file=sys.stderr)
+    return 2
+
+
+def c_fleet(b, ns):
+    from . import fleet
+    b.require()
+    result = fleet.check(b, days=ns.days, target=ns.target)
+    _emit(ns, result, fleet.format_report(result))
+    return 0 if result.get("ok") else 3
+
+
 # -- parser ----------------------------------------------------------------------------------
 def build_parser():
     common = _common()
@@ -308,7 +444,8 @@ def build_parser():
     sp.add_argument("message")
     sp.add_argument("--max-tokens", type=int, default=250)
     sp.add_argument("--history", action="store_true")
-    sp = cmd("remember", c_remember, "save one fact", aliases=("note", "save", "add", "record", "write"))
+    sp = cmd("remember", c_remember, "save one fact (recalls standing rules first)",
+             aliases=("note", "save", "add", "record", "write", "capture"))
     sp.add_argument("summary", nargs="+")
     _fact_opts(sp)
     sp.add_argument("--force", action="store_true", help="keep a near-duplicate")
@@ -394,6 +531,40 @@ def build_parser():
     cmd("reindex", c_reindex, "rebuild derived/ from data/")
     sp = cmd("stats", c_stats, "usage telemetry")
     sp.add_argument("--days", type=int, default=7)
+    sp = cmd("standing", c_standing, "list, add or remove standing rules")
+    sp.add_argument("action", nargs="?", choices=("list", "add", "rm"), default="list")
+    sp.add_argument("text", nargs="*")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--handles", default=None, help="comma-separated @handles")
+    sp.add_argument("--aliases", default=None)
+    sp.add_argument("--keywords", default=None, help="action keywords, comma-separated")
+    sp.add_argument("--agents", default=None, help="agents this rule is scoped to")
+    sp.add_argument("--pin", action="store_true", help="always show this rule for its agents")
+    sp = cmd("standing-check", c_standing_check, "probe that standing rules fire")
+    sp.add_argument("--query", default=None)
+    sp.add_argument("--handle", default=None)
+    sp.add_argument("--expect", default=None, help="comma-separated rule ids that must fire")
+    sp.add_argument("--probe", default=None, help="run one configured probe id")
+    sp = cmd("hard", c_hard, "list, add or remove hard-rule summaries")
+    sp.add_argument("action", nargs="?", choices=("list", "add", "rm"), default="list")
+    sp.add_argument("text", nargs="*")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--actions", default=None, help="actions this rule gates, comma-separated")
+    sp.add_argument("--allow-transport", default=None)
+    sp.add_argument("--deny-transport", default=None)
+    sp.add_argument("--require-attachment", action="store_true")
+    sp.add_argument("--agents", default=None, help="agents allowed to take the action")
+    sp = cmd("preflight", c_preflight, "gate an action on hard_rules.json")
+    sp.add_argument("--action", required=True)
+    sp.add_argument("--transport", default=None)
+    sp.add_argument("--channel", default=None)
+    sp.add_argument("--attachment", default=None)
+    sp.add_argument("--file", default=None)
+    sp.add_argument("--message", default="")
+    sp.add_argument("--set", action="append", default=None, help="extra predicate field key=value")
+    sp = cmd("fleet-check", c_fleet, "0-LLM standing probes and check-in adoption")
+    sp.add_argument("--days", type=int, default=None)
+    sp.add_argument("--target", type=float, default=None)
     return p
 
 

@@ -9,6 +9,7 @@ This spec is written to be handed directly to an AI assistant (Grok Bot, Claude,
 > the default root is `$BRAIN_DIR` or `~/agent-brain` (on Grok Bot use `BRAIN_DIR=/workspace/brain`); tests use
 > `pytest`; harvest steps H1–H5 and normalisation are done by the assistant and imported with
 > `brain harvest apply <file.jsonl>`; the optional multi-bot protocol (section 11) is not implemented yet.
+> Section 15 (standing rules, preflight and the zero-LLM fleet check) is implemented.
 > Paths like `/workspace/brain` are examples for a Grok Bot box; any persistent folder works.
 
 ---
@@ -544,6 +545,36 @@ Each phase ends with `brain backup` and a one-line report to the owner. Tests us
 
 ### 14.1 Report format to the owner (per phase)
 `Phase 4 done: recall finds the right fact 96.7% of the time (target 95%), average 142 tokens, 88 ms. 12 nicknames learned. Details: /workspace/brain/scratch/phase4-2026-12-14.md`
+
+---
+
+## 15. Standing Rules, Preflight and Fleet Check (v1.1)
+
+Prose in a profile is not a guarantee. Four failures show up in real fleets: `@handles` are not normalised, so the rule misses the message; the recall cap or the repeat-start delta (`unchanged since HH:MM`, within `BRAIN_DELTA_MINUTES`, default 30) hides it; an intake that saves and then searches gets only the new note; a single truncated JSONL line crashes the monitor and the miss goes unreported. This section is the code for those failures. Every piece has `BRAIN_NO_<FEATURE>=1` (P11).
+
+### 15.1 Standing rules (`data/standing_rules.json`)
+
+A rule has `id`, `text`, `handles`, `aliases`, `keywords`, `agents`, `pinned` and `status`. Handle keys fold case and accents and drop `@`, `_` and `-`, so `@Acme_Brand` and `acme-brand` are one key. A spaced phrase is an alias, matched on word boundaries. A pinned rule is shown on every turn for its agents (or for every agent, when `agents` is empty). A rule that lists agents does not fire for other agents.
+
+`brain turn` prints matching rules in full **after** the capped recall block and **after** a delta line. The text is never trimmed to `--max-tokens`. `brain remember` / `brain capture` matches **before** appending and prints hits above `REMEMBERED`, including when the write is then refused.
+
+`brain standing-check --query "..." --handle @acme_brand --expect sr-acme-voice` exits 0 when every expected id fires and 3 when one does not. With no sample, it runs the file's `probes` list. `BRAIN_NO_STANDING=1` stops injection only; probes still read the registry.
+
+### 15.2 Hard rules (`data/hard_rules.json`) and `brain preflight`
+
+Rules name the `actions` they gate and any of: `allow_transport`, `deny_transport`, `require_attachment`, `allow_agents`, and `predicates` (`equals`, `nonempty`, `file`, `agent`, `deny`, `regex`). Unknown predicate ops fail closed. The attachment check requires a non-empty file and does not read it.
+
+`brain preflight --action publish --transport approved-channel --attachment ./brief.md` prints `PREFLIGHT OK` or, on stderr, `FAILED: <id>: <reason>` for every violated rule and exits 2. `brain turn` pins a compact `HARD:` line (every id, summaries shortened to fit about 60 tokens). `BRAIN_NO_PREFLIGHT=1` skips the gate. `BRAIN_NO_HARD=1` omits the pin.
+
+### 15.3 Fleet check (`brain fleet-check`, zero model calls)
+
+`data/fleet.json` sets `adoption_target` (default 0.70), `window_days` and `agents`. The check:
+
+1. Runs standing-rule probes. A miss fails the run.
+2. Scores adoption as the fraction of configured agents with a `turn` or `checkin` event inside the window. Under the target fails the run (exit 3) and names the missing agents.
+3. Reads `events.jsonl` per line. A truncated, undecodable or non-object line is skipped and reported (`LOG skipped N`). Later lines still count. The skip itself is not a failure.
+
+`BRAIN_NO_FLEET=1` exits 0 without checking. `--target` and `BRAIN_FLEET_TARGET` override the threshold. No configured agents reports `ADOPTION n/a` and does not fail.
 
 ---
 

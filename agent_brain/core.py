@@ -125,6 +125,10 @@ class Brain:
         self.triggers_path = self.data / "triggers.json"
         self.guards_path = self.data / "guards.md"
         self.profile_path = self.data / "profile.md"
+        self.standing_path = self.data / "standing_rules.json"
+        self.hard_rules_path = self.data / "hard_rules.json"
+        self.fleet_path = self.data / "fleet.json"
+        self.last_standing = []
         self.bodies = self.data / "bodies"
         self.derived = self.root / "derived"
         self.db_path = self.derived / "brain.db"
@@ -186,6 +190,14 @@ class Brain:
             from . import triggers
             store.atomic_write_json(self.triggers_path, triggers.empty_map())
             created.append(self.triggers_path.name)
+        from . import fleet, hardrules, standing
+        for path, payload in (
+                (self.standing_path, standing.empty_registry),
+                (self.hard_rules_path, hardrules.empty_rules),
+                (self.fleet_path, fleet.empty_fleet)):
+            if not path.exists():
+                store.atomic_write_json(path, payload())
+                created.append(path.name)
         self.index().rebuild()
         return created
 
@@ -281,6 +293,8 @@ class Brain:
             raise BrainError("looks like a secret (%s); not stored. Keep credentials in a password manager." % reason)
         if created is not None and parse_ts(created) is None:
             raise BrainError("created must be an ISO date/time, got '%s'" % created)
+        # Recall standing rules before the write, so a new note cannot be the only hit.
+        self.last_standing = self._preview_standing(summary)
         facts = self.facts()
         live = [f for f in facts.values() if f.get("status") == "active" and f["id"] != supersedes]
         key = norm_key(summary)
@@ -517,8 +531,54 @@ class Brain:
                 retention = {}
         return Recaller(self.index(), T.load(self.triggers_path), retention)
 
+    def _preview_standing(self, text):
+        from .standing import match_text
+        try:
+            return match_text(self.standing_path, text, agent=self.agent)
+        except OSError:
+            return []
+
+    def _repeat_delta(self, ids, msg):
+        """When this agent just ran the same message and recalled the same ids, return HH:MM.
+
+        The message is compared by hash so the event log stays free of fact text.
+        A different message is never collapsed, even when both recalls are empty.
+        Standing rules are not part of ``ids`` and must not be hidden by this.
+        ``BRAIN_NO_DELTA=1`` disables it. ``BRAIN_DELTA_MINUTES`` sets the window (default 30).
+        """
+        from .flags import off
+        if off("DELTA"):
+            return None
+        try:
+            window_min = float(os.environ.get("BRAIN_DELTA_MINUTES", "30"))
+        except (TypeError, ValueError):
+            window_min = 30.0
+        prev = None
+        for event in reversed(store.read_rows(self.events_path)[0]):
+            if event.get("ev") == "turn" and event.get("agent") == self.agent and "recall_ids" in event:
+                prev = event
+                break
+        if not prev or not prev.get("qhash"):
+            return None
+        ts = parse_ts(prev.get("ts"))
+        if ts is None:
+            return None
+        age = (datetime.now().astimezone() - ts).total_seconds()
+        if age > window_min * 60:
+            return None
+        if prev.get("qhash") != sha1(norm_key(msg))[:12]:
+            return None
+        if list(prev.get("recall_ids") or []) != list(ids):
+            return None
+        return ts.strftime("%H:%M")
+
     def turn(self, msg, tid=None, max_tokens=250, deep=False, peek=False, history=False, profile=False):
-        """The one start-of-turn call: guards + due + recall (hard-capped) + rejected-before hits."""
+        """The one start-of-turn call: guards + hard rules + due + recall (hard-capped).
+
+        Rejected hits and matching standing rules are appended in full, outside the
+        recall token cap, including on a repeat start that delta-hides unchanged facts.
+        """
+        from . import hardrules, standing
         from .recall import PAST_CUES
         t0 = time.perf_counter()
         self.require()
@@ -532,6 +592,9 @@ class Brain:
         g = self.guards()
         if g:
             out.append(_cut("GUARDS: " + " \u00b7 ".join(g), GUARD_TOKENS))
+        hard_line = hardrules.render_pin(self.hard_rules_path)
+        if hard_line:
+            out.append(hard_line)
         due = self._due_line()
         if due:
             out.append(due)
@@ -542,7 +605,11 @@ class Brain:
         lines, rused = rc.pack(ranked, budget)
         ids = [k for k, _ in lines]
         terms = query_terms(words(msg), rc.stop)
-        if lines:
+        delta_at = None if peek else self._repeat_delta(ids, msg)
+        if delta_at is not None:
+            shown = ", ".join(ids) if ids else "none"
+            out.append("RECALL: unchanged since %s: %s" % (delta_at, shown))
+        elif lines:
             out.append("RECALL:")
             out.extend(line for _, line in lines)
             more = 'brain q "%s" \u00b7 ' % " ".join(terms[:3]) if terms else ""
@@ -551,14 +618,20 @@ class Brain:
             out.append("RECALL: no matching facts")
         for r in self._rejected_hits(msg):
             out.append("REJECTED BEFORE: %s %s -- %s" % (r["id"], r["what"][:80], r["why"][:80]))
+        standing_hits = self._preview_standing(msg)
+        block = standing.render_block(standing_hits)
+        if block:
+            out.append(block)
         low = " ".join(words(msg))
-        if len(lines) < 2 and any(c in low for c in PAST_CUES):
+        if delta_at is None and len(lines) < 2 and any(c in low for c in PAST_CUES):
             out.append('HINT: no fact found -- search past conversations for "%s", then brain remember the answer.'
                        % " ".join(terms[:4]))
         ms = round((time.perf_counter() - t0) * 1000, 1)
         if not peek:
             self.log_ask(ir, tid, msg)
-            self.log("turn", tid=tid, ir=ir, tok=rused, recall_ids=ids, ms=ms)
+            self.log("turn", tid=tid, ir=ir, tok=rused, recall_ids=ids, ms=ms,
+                     qhash=sha1(norm_key(msg))[:12], delta=delta_at is not None,
+                     standing_ids=[h["id"] for h in standing_hits])
         return "\n".join(out), ids, rused
 
     def query(self, q, k=8, tokens=250, type_=None, tag=None, entity=None, history=False):

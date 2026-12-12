@@ -63,6 +63,75 @@ ranked per clause and interleaved so "check the furnace filter and when Ava's bi
 When recall misses, `brain miss "<your exact words>" --expected <id>` adds your phrasing as an alias and records a
 test case, so the same miss can't happen twice.
 
+## Why prose rules disappear
+
+A standing instruction that lives only in a profile or a chat is not a rule a fleet can count on:
+
+- **`@handles` do not survive search.** `@Acme_Brand`, `acme_brand` and `ACME-BRAND` are different strings to a keyword search, so the rule never matches the message the agent actually received.
+- **Token caps and repeat-start deltas drop it.** Recall is hard-capped, and a second start within 30 minutes prints `unchanged since HH:MM` instead of the previous block. A rule that lived inside that block is gone, even though the rule did not change.
+- **Saving before recalling shadows it.** An intake that writes the new note and then searches often gets that note back as the only hit. The standing rule was the thing the agent needed before the write.
+- **One bad log line silences the monitor.** A JSONL row cut off when the disk fills raises, the health check crashes, and nobody notices that check-ins stopped or that a probe no longer fires.
+
+Standing rules, the preflight gate and `brain fleet-check` are the code for those four failures. Each one turns off with `BRAIN_NO_<FEATURE>=1` (see SPEC P11).
+
+## Standing rules
+
+`data/standing_rules.json` is the registry. A rule matches a normalised `@handle` (`@Acme_Brand`, `acme_brand` and `ACME-BRAND` are the same key), an alias phrase, or an action keyword. A rule with `"pinned": true` is always shown to the agents listed on it (or to every agent, when it lists none). Rules that name agents do not fire for anyone else.
+
+Matching rules are printed in full **after** the capped recall block, on every `brain turn`, including a repeat start that delta-hides unchanged facts. Nothing in that block is trimmed to `--max-tokens`.
+
+```bash
+brain standing add "When speaking as @acme_brand, use the published voice guide." \
+  --id sr-acme-voice --handles @acme_brand --aliases "acme brand" --keywords publish,post
+brain standing add "Ops-bot never restarts a unit without a work order id." \
+  --id sr-ops-pin --agents ops-bot --pin
+brain standing-check --query "post as @Acme_Brand" --expect sr-acme-voice
+```
+
+`brain remember` and `brain capture` run the same match **before** the write and print any hit above `REMEMBERED`, including when the save is then refused as a duplicate. Configured probes live under `probes` in the same file; `brain standing-check` with no sample query runs them and exits 3 when an expected id does not fire.
+
+`BRAIN_NO_STANDING=1` stops injection into `turn` and `remember`. Probes still evaluate the registry. `BRAIN_NO_DELTA=1` prints the full recall block on a repeat start. `BRAIN_DELTA_MINUTES` changes the 30-minute window.
+
+## Hard rules and preflight
+
+`data/hard_rules.json` is the machine-checkable list: allowed transport, a required non-empty attachment, an agent allow-list, and small declarative predicates (`equals`, `nonempty`, `file`, `agent`, `deny`, `regex`). There is no expression evaluator.
+
+`brain turn` pins one compact `HARD:` line so the session sees every rule id. Long summaries are shortened; the ids are not dropped. `brain preflight --action <action>` checks the rules that name that action and exits **2** with one `FAILED: <id>: <reason>` line per violation.
+
+```bash
+brain preflight --action publish --transport approved-channel \
+  --attachment ./brief.md --message "brief attached" --set ticket=WO-100 \
+  --agent publisher-bot
+```
+
+```json
+{
+  "id": "hr-publish-channel",
+  "summary": "Publish only on the approved channel with the brief attached.",
+  "actions": ["publish", "post"],
+  "allow_transport": ["approved-channel"],
+  "require_attachment": true,
+  "allow_agents": ["publisher-bot", "ops-bot"],
+  "predicates": [{"op": "nonempty", "field": "message"}]
+}
+```
+
+`BRAIN_NO_PREFLIGHT=1` makes preflight exit 0 without checking. `BRAIN_NO_HARD=1` omits the pin line. The gate does not read attachment contents, only that the path is a non-empty file.
+
+## Fleet check (no model calls)
+
+`brain fleet-check` is a local, zero-LLM pass over `data/fleet.json`, the standing-rule probes, and `events.jsonl`:
+
+- Every configured probe must still fire.
+- The share of configured agents with a `turn` or `checkin` event inside the window must meet `adoption_target` (default **70%**).
+- A truncated, undecodable or otherwise malformed JSONL line is skipped and counted (`LOG skipped N malformed lines`). It does not abort the check or hide later rows.
+
+```json
+{"adoption_target": 0.70, "window_days": 7, "agents": ["publisher-bot", "ops-bot"]}
+```
+
+Exit 0 on `FLEET PASS`, 3 on `FLEET FAIL`. `BRAIN_NO_FLEET=1` skips the check. `--target` or `BRAIN_FLEET_TARGET` overrides the threshold for one run. An empty agent list does not fail; the report says adoption is not applicable.
+
 ## What the tests show
 
 The suite runs on a synthetic 47-fact personal-assistant brain (people, pets, cars, appliances, appointments, bills):
@@ -89,6 +158,11 @@ before claiming savings (SPEC.md §10.2).
 | `brain forget <id> --why "..."` | Hide from recall (`--purge` physically removes it) |
 | `brain done` / `redate` / `due` | Commitments: close with evidence, re-date with a reason, list overdue and upcoming |
 | `brain guard [add\|rm]` | Tier 1 standing guards (max 6 × 12 words, 40 tokens) |
+| `brain standing [add\|rm]` | Standing-rule registry (`@handle`, alias, keyword, agent pin) |
+| `brain standing-check` | Probe that configured rules still fire (exit 3 on a miss) |
+| `brain hard [add\|rm]` | Hard-rule summaries pinned on every turn |
+| `brain preflight --action <action>` | Gate an action; exit 2 with the rule id and the reason |
+| `brain fleet-check` | 0-LLM probe and check-in adoption check (exit 3 on FAIL) |
 | `brain reject "<idea>" --why "..."` | Tried-and-rejected registry; hits print on every matching turn |
 | `brain draft <topic> <file>` | Index a deliverable so it's recallable |
 | `brain asks --open` / `deliver` / `cite` | Ask tracker and citation audit |
@@ -110,7 +184,8 @@ recall check. Most accept `--json`.
 ```text
 $BRAIN_DIR/
 ├── data/          source of truth: facts.jsonl (append-only, latest row wins), events, asks, rejected,
-│                  drafts, triggers.json (versioned), guards.md, profile.md, bodies/
+│                  drafts, triggers.json (versioned), guards.md, profile.md, bodies/,
+│                  standing_rules.json, hard_rules.json, fleet.json
 ├── derived/       brain.db (SQLite + FTS5): safe to delete, rebuilt by brain reindex
 ├── eval/          recall_cases.jsonl and the last 20 test-recall results
 ├── scratch/       long reports and molt snapshots
